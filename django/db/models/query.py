@@ -40,6 +40,7 @@ from django.utils import timezone
 from django.utils.deprecation import RemovedInDjango70Warning, RemovedInDjango71Warning
 from django.utils.functional import cached_property
 from django.utils.warnings import django_file_prefixes
+from django.io_toggle import FetchBlocked, fetch
 
 # The maximum number of results to fetch in a get() query.
 MAX_GET_RESULTS = 21
@@ -438,8 +439,13 @@ class QuerySet(AltersData):
     def __aiter__(self):
         # Remember, __aiter__ itself is synchronous, it's the thing it returns
         # that is async!
+        # async def generator():
+        #     await sync_to_async(self._fetch_all)()
+        #     for item in self._result_cache:
+        #         yield item
+
         async def generator():
-            await sync_to_async(self._fetch_all)()
+            self.__fetch_me__()
             for item in self._result_cache:
                 yield item
 
@@ -469,6 +475,8 @@ class QuerySet(AltersData):
             return self._result_cache[k]
 
         if isinstance(k, slice):
+            if k.step:
+                raise NotSupportedError
             qs = self._chain()
             if k.start is not None:
                 start = int(k.start)
@@ -479,7 +487,7 @@ class QuerySet(AltersData):
             else:
                 stop = None
             qs.query.set_limits(start, stop)
-            return list(qs)[:: k.step] if k.step else qs
+            return qs
 
         qs = self._chain()
         qs.query.set_limits(k, k + 1)
@@ -502,6 +510,8 @@ class QuerySet(AltersData):
         return combined
 
     def __or__(self, other):
+        if other is fetch:
+            return NotImplemented
         self._check_operator_queryset(other, "|")
         self._merge_sanity_check(other)
         if isinstance(self, EmptyQuerySet):
@@ -2255,9 +2265,23 @@ class QuerySet(AltersData):
 
     def _fetch_all(self):
         if self._result_cache is None:
+            raise FetchBlocked
+        if self._prefetch_related_lookups and not self._prefetch_done:
+            raise FetchBlocked
+
+    @fetch
+    def __fetch_me__(self):
+        if self._result_cache is None:
             self._result_cache = list(self._iterable_class(self))
         if self._prefetch_related_lookups and not self._prefetch_done:
             self._prefetch_related_objects()
+
+    def __await__(self):
+        return self.__await_me__().__await__()
+
+    async def __await_me__(self):
+        self.__fetch_me__()
+        return self
 
     def _next_is_sticky(self):
         """

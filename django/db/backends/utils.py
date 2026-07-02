@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from hashlib import md5
 
 from django.apps import apps
+from django.core.checks.security.base import check_cross_origin_opener_policy
 from django.db import NotSupportedError
 from django.utils.dateparse import parse_time
 
@@ -76,11 +77,15 @@ class CursorWrapper:
                 return self.cursor.callproc(procname, params, kparams)
 
     def execute(self, sql, params=None):
+        from django.io_toggle import check_io_toggle
+        check_io_toggle()
         return self._execute_with_wrappers(
             sql, params, many=False, executor=self._execute
         )
 
     def executemany(self, sql, param_list):
+        from django.io_toggle import check_io_toggle
+        check_io_toggle()
         return self._execute_with_wrappers(
             sql, param_list, many=True, executor=self._executemany
         )
