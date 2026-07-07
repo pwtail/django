@@ -23,7 +23,8 @@ from django.utils.version import get_version_tuple
 
 try:
     try:
-        import psycopg as Database
+        # import psycopg as Database
+        from . import driver as Database
     except ImportError:
         import psycopg2 as Database
 except ImportError:
@@ -315,7 +316,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         return conn_params
 
     @async_unsafe
-    def get_new_connection(self, conn_params):
+    async def get_new_connection(self, conn_params):
         # self.isolation_level must be set:
         # - after connecting to the database in order to obtain the database's
         #   default when no value is explicitly specified in options.
@@ -342,7 +343,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             self.pool.open()
             connection = self.pool.getconn()
         else:
-            connection = self.Database.connect(**conn_params)
+            connection = await self.Database.connect(**conn_params)
         if set_isolation_level:
             connection.isolation_level = self.isolation_level
         if not is_psycopg3:
@@ -361,33 +362,33 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             return False
         return self._configure_timezone(self.connection)
 
-    def _configure_timezone(self, connection):
+    async def _configure_timezone(self, connection):
         conn_timezone_name = connection.info.parameter_status("TimeZone")
         timezone_name = self.timezone_name
         if timezone_name and conn_timezone_name != timezone_name:
-            with connection.cursor() as cursor:
-                cursor.execute(self.ops.set_time_zone_sql(), [timezone_name])
+            async with connection.cursor() as cursor:
+                await cursor.execute(self.ops.set_time_zone_sql(), [timezone_name])
             return True
         return False
 
-    def _configure_role(self, connection):
+    async def _configure_role(self, connection):
         if new_role := self.settings_dict["OPTIONS"].get("assume_role"):
-            with connection.cursor() as cursor:
+            async with connection.cursor() as cursor:
                 sql = self.ops.compose_sql("SET ROLE %s", [new_role])
-                cursor.execute(sql)
+                await cursor.execute(sql)
             return True
         return False
 
-    def _configure_connection(self, connection):
+    async def _configure_connection(self, connection):
         # This function is called from init_connection_state and from the
         # psycopg pool itself after a connection is opened.
 
         # Commit after setting the time zone.
-        commit_tz = self._configure_timezone(connection)
+        commit_tz = await self._configure_timezone(connection)
         # Set the role on the connection. This is useful if the credential used
         # to login is not the same as the role that owns database resources. As
         # can be the case when using temporary or ephemeral credentials.
-        commit_role = self._configure_role(connection)
+        commit_role = await self._configure_role(connection)
 
         return commit_role or commit_tz
 
@@ -407,14 +408,14 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 else:
                     return self.connection.close()
 
-    def init_connection_state(self):
-        super().init_connection_state()
+    async def init_connection_state(self):
+        await super().init_connection_state()
 
         if self.connection is not None and not self.pool:
-            commit = self._configure_connection(self.connection)
+            commit = await self._configure_connection(self.connection)
 
-            if commit and not self.get_autocommit():
-                self.connection.commit()
+            if commit and not await self.get_autocommit():
+                await self.connection.commit()
 
     @async_unsafe
     def create_cursor(self, name=None):

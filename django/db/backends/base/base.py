@@ -7,7 +7,7 @@ import time
 import warnings
 import zoneinfo
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, asynccontextmanager
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -219,10 +219,10 @@ class BaseDatabaseWrapper:
             "method"
         )
 
-    def init_connection_state(self):
+    async def init_connection_state(self):
         """Initialize the database connection settings."""
         if self.alias not in RAN_DB_VERSION_CHECK:
-            self.check_database_version_supported()
+            # self.check_database_version_supported()
             RAN_DB_VERSION_CHECK.add(self.alias)
 
     def create_cursor(self, name=None):
@@ -234,7 +234,7 @@ class BaseDatabaseWrapper:
     # ##### Backend-specific methods for creating connections #####
 
     @async_unsafe
-    def connect(self):
+    async def connect(self):
         """Connect to the database. Assume that the connection is closed."""
         # Check for invalid configurations.
         self.check_settings()
@@ -253,9 +253,9 @@ class BaseDatabaseWrapper:
         self.health_check_done = True
         # Establish the connection
         conn_params = self.get_connection_params()
-        self.connection = self.get_new_connection(conn_params)
-        self.set_autocommit(self.settings_dict["AUTOCOMMIT"])
-        self.init_connection_state()
+        self.connection = await self.get_new_connection(conn_params)
+        await self.set_autocommit(self.settings_dict["AUTOCOMMIT"])
+        await self.init_connection_state()
         connection_created.send(sender=self.__class__, connection=self)
 
         self.run_on_commit = []
@@ -268,7 +268,7 @@ class BaseDatabaseWrapper:
             )
 
     @async_unsafe
-    def ensure_connection(self):
+    async def ensure_connection(self):
         """Guarantee that a connection to the database is established."""
         if self.connection is None:
             if self.in_atomic_block and self.closed_in_transaction:
@@ -276,7 +276,7 @@ class BaseDatabaseWrapper:
                     "Cannot open a new connection in an atomic block."
                 )
             with self.wrap_database_errors:
-                self.connect()
+                await self.connect()
 
     # ##### Backend-specific wrappers for PEP-249 connection methods #####
 
@@ -291,57 +291,62 @@ class BaseDatabaseWrapper:
             wrapped_cursor = self.make_cursor(cursor)
         return wrapped_cursor
 
-    def _cursor(self, name=None):
+    async def _cursor(self, name=None):
         self.close_if_health_check_failed()
-        self.ensure_connection()
+        await self.ensure_connection()
         with self.wrap_database_errors:
             return self._prepare_cursor(self.create_cursor(name))
 
-    def _commit(self):
+    async def _commit(self):
         if self.connection is not None:
             with debug_transaction(self, "COMMIT"), self.wrap_database_errors:
-                return self.connection.commit()
+                return await self.connection.commit()
 
-    def _rollback(self):
+    async def _rollback(self):
         if self.connection is not None:
             with debug_transaction(self, "ROLLBACK"), self.wrap_database_errors:
-                return self.connection.rollback()
+                return await self.connection.rollback()
 
-    def _close(self):
+    async def _close(self):
         if self.connection is not None:
             with self.wrap_database_errors:
-                return self.connection.close()
+                return await self.connection.close()
 
     # ##### Generic wrappers for PEP-249 connection methods #####
 
     @async_unsafe
-    def cursor(self):
+    @asynccontextmanager
+    async def cursor(self):
         """Create a cursor, opening a connection if necessary."""
-        return self._cursor()
+        try:
+            yield (cur := await self._cursor())
+        finally:
+            # await cur.close()
+            1
 
     @async_unsafe
-    def commit(self):
+    async def commit(self):
         """Commit a transaction and reset the dirty flag."""
         self.validate_thread_sharing()
         self.validate_no_atomic_block()
-        self._commit()
+        await self._commit()
         # A successful commit means that the database connection works.
         self.errors_occurred = False
         self.run_commit_hooks_on_set_autocommit_on = True
 
     @async_unsafe
-    def rollback(self):
+    async def rollback(self):
         """Roll back a transaction and reset the dirty flag."""
         self.validate_thread_sharing()
         self.validate_no_atomic_block()
-        self._rollback()
+        await self._rollback()
         # A successful rollback means that the database connection works.
         self.errors_occurred = False
         self.needs_rollback = False
         self.run_on_commit = []
 
     @async_unsafe
-    def close(self):
+    async def close(self):
         """Close the connection to the database."""
         self.validate_thread_sharing()
         self.run_on_commit = []
@@ -352,7 +357,7 @@ class BaseDatabaseWrapper:
         if self.closed_in_transaction or self.connection is None:
             return
         try:
-            self._close()
+            await self._close()
         finally:
             if self.in_atomic_block:
                 self.closed_in_transaction = True
@@ -449,12 +454,12 @@ class BaseDatabaseWrapper:
 
     # ##### Generic transaction management methods #####
 
-    def get_autocommit(self):
+    async def get_autocommit(self):
         """Get the autocommit state."""
-        self.ensure_connection()
+        await self.ensure_connection()
         return self.autocommit
 
-    def set_autocommit(
+    async def set_autocommit(
         self, autocommit, force_begin_transaction_with_broken_autocommit=False
     ):
         """
@@ -470,7 +475,7 @@ class BaseDatabaseWrapper:
         """
         self.validate_no_atomic_block()
         self.close_if_health_check_failed()
-        self.ensure_connection()
+        await self.ensure_connection()
 
         start_transaction_under_autocommit = (
             force_begin_transaction_with_broken_autocommit
@@ -481,9 +486,12 @@ class BaseDatabaseWrapper:
         if start_transaction_under_autocommit:
             self._start_transaction_under_autocommit()
         elif autocommit:
-            self._set_autocommit(autocommit)
+            await self.connection.set_autocommit(autocommit)
         else:
+            #FIXME
+            assert False
             with debug_transaction(self, "BEGIN"):
+                #FIXME
                 self._set_autocommit(autocommit)
         self.autocommit = autocommit
 
@@ -678,6 +686,7 @@ class BaseDatabaseWrapper:
         return utils.CursorDebugWrapper(cursor, self)
 
     def make_cursor(self, cursor):
+        return cursor
         """Create a cursor without debug logging."""
         return utils.CursorWrapper(cursor, self)
 
