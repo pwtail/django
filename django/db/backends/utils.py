@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from hashlib import md5
 
 from django.apps import apps
-from django.core.checks.security.base import check_cross_origin_opener_policy
 from django.db import NotSupportedError
 from django.utils.dateparse import parse_time
 
@@ -76,27 +75,23 @@ class CursorWrapper:
                 params = params or ()
                 return self.cursor.callproc(procname, params, kparams)
 
-    def execute(self, sql, params=None):
-        from django.io_toggle import check_io_toggle
-        check_io_toggle()
-        return self._execute_with_wrappers(
+    async def execute(self, sql, params=None):
+        return await self._execute_with_wrappers(
             sql, params, many=False, executor=self._execute
         )
 
     def executemany(self, sql, param_list):
-        from django.io_toggle import check_io_toggle
-        check_io_toggle()
         return self._execute_with_wrappers(
             sql, param_list, many=True, executor=self._executemany
         )
 
-    def _execute_with_wrappers(self, sql, params, many, executor):
+    async def _execute_with_wrappers(self, sql, params, many, executor):
         context = {"connection": self.db, "cursor": self}
-        for wrapper in reversed(self.db.execute_wrappers):
-            executor = functools.partial(wrapper, executor)
-        return executor(sql, params, many, context)
+        # for wrapper in reversed(self.db.execute_wrappers):
+        #     executor = functools.partial(wrapper, executor)
+        return await executor(sql, params, many, context)
 
-    def _execute(self, sql, params, *ignored_wrapper_args):
+    async def _execute(self, sql, params, *ignored_wrapper_args):
         # Raise a warning during app initialization (stored_app_configs is only
         # ever set during testing).
         if not apps.ready and not apps.stored_app_configs:
@@ -105,9 +100,9 @@ class CursorWrapper:
         with self.db.wrap_database_errors:
             if params is None:
                 # params default might be backend specific.
-                return self.cursor.execute(sql)
+                return await self.cursor.execute(sql)
             else:
-                return self.cursor.execute(sql, params)
+                return await self.cursor.execute(sql, params)
 
     def _executemany(self, sql, param_list, *ignored_wrapper_args):
         # Raise a warning during app initialization (stored_app_configs is only

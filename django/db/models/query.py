@@ -90,14 +90,17 @@ class BaseIterable:
 class ModelIterable(BaseIterable):
     """Iterable that yields a model instance for each row."""
 
-    def __iter__(self):
+    def __aiter__(self):
+        return self._aiter()
+
+    async def _aiter(self):
         queryset = self.queryset
         db = queryset.db
         compiler = queryset.query.get_compiler(using=db)
         fetch_mode = queryset._fetch_mode
         # Execute the query. This will also fill compiler.select, klass_info,
         # and annotations.
-        results = compiler.execute_sql(
+        results = await compiler.execute_sql(
             chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size
         )
         select, klass_info, annotation_col_map = (
@@ -445,7 +448,7 @@ class QuerySet(AltersData):
         #         yield item
 
         async def generator():
-            self.__fetch_me__()
+            await self.__fetch_me__()
             for item in self._result_cache:
                 yield item
 
@@ -1208,27 +1211,27 @@ class QuerySet(AltersData):
     async def alatest(self, *fields):
         return await sync_to_async(self.latest)(*fields)
 
-    def first(self):
+    async def first(self):
         """Return the first object of a query or None if no match is found."""
         if self.ordered or not self.query.default_ordering:
             queryset = self
         else:
             self._check_ordering_first_last_queryset_aggregation(method="first")
             queryset = self.order_by("pk")
-        for obj in queryset[:1]:
+        async for obj in queryset[:1]:
             return obj
 
     async def afirst(self):
         return await sync_to_async(self.first)()
 
-    def last(self):
+    async def last(self):
         """Return the last object of a query or None if no match is found."""
         if self.ordered or not self.query.default_ordering:
             queryset = self.reverse()
         else:
             self._check_ordering_first_last_queryset_aggregation(method="last")
             queryset = self.order_by("-pk")
-        for obj in queryset[:1]:
+        async for obj in queryset[:1]:
             return obj
 
     async def alast(self):
@@ -1435,7 +1438,7 @@ class QuerySet(AltersData):
 
     aupdate.alters_data = True
 
-    def _update(self, values, returning_fields=None):
+    async def _update(self, values, returning_fields=None):
         """
         A version of update() that accepts field objects instead of field
         names. Used primarily for model saving and not intended for use by
@@ -1451,7 +1454,7 @@ class QuerySet(AltersData):
         self._result_cache = None
         if returning_fields is None:
             return query.get_compiler(self.db).execute_sql(ROW_COUNT)
-        return query.get_compiler(self.db).execute_returning_sql(returning_fields)
+        return await query.get_compiler(self.db).execute_returning_sql(returning_fields)
 
     _update.alters_data = True
     _update.queryset_only = False
@@ -2119,7 +2122,7 @@ class QuerySet(AltersData):
     # PRIVATE METHODS #
     ###################
 
-    def _insert(
+    async def _insert(
         self,
         objs,
         fields,
@@ -2144,7 +2147,7 @@ class QuerySet(AltersData):
             unique_fields=unique_fields,
         )
         query.insert_values(fields, objs, raw=raw)
-        return query.get_compiler(using=using).execute_sql(returning_fields)
+        return await query.get_compiler(using=using).execute_sql(returning_fields)
 
     _insert.alters_data = True
     _insert.queryset_only = False
@@ -2269,12 +2272,14 @@ class QuerySet(AltersData):
         if self._prefetch_related_lookups and not self._prefetch_done:
             raise FetchBlocked
 
-    @fetch
-    def __fetch_me__(self):
+    # @fetch
+    async def __fetch_me__(self):
         if self._result_cache is None:
-            self._result_cache = list(self._iterable_class(self))
+            self._result_cache = [
+                obj async for obj in self._iterable_class(self)
+            ]
         if self._prefetch_related_lookups and not self._prefetch_done:
-            self._prefetch_related_objects()
+            await self._prefetch_related_objects()
 
     def __await__(self):
         return self.__await_me__().__await__()
