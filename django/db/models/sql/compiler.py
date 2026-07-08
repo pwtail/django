@@ -1592,9 +1592,9 @@ class SQLCompiler:
             rows = await self.composite_fields_to_tuples(rows, fields)
         if tuple_expected:
             rows = tuple(row async for row in rows)
-        return rows
 
-        #TODO
+        async for row in rows:
+            yield row
 
     def has_results(self):
         """
@@ -1691,8 +1691,8 @@ class SQLCompiler:
             # before going any further. Use chunked_fetch if requested,
             # unless the database doesn't support it.
             # return list(result)
-
-            return [rows async for rows in result]
+            'do nothing'
+            # return [rows async for rows in result]
 
         return result
 
