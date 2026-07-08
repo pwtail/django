@@ -47,7 +47,9 @@ class ProgrammingError(DatabaseError):
 
 
 class NotSupportedError(DatabaseError):
-    pass
+
+    def __init__(self):
+        1
 
 
 class DatabaseErrorWrapper:

@@ -40,6 +40,7 @@ from django.utils import timezone
 from django.utils.deprecation import RemovedInDjango70Warning, RemovedInDjango71Warning
 from django.utils.functional import cached_property
 from django.utils.warnings import django_file_prefixes
+from django.io_toggle import FetchBlocked
 
 # The maximum number of results to fetch in a get() query.
 MAX_GET_RESULTS = 21
@@ -89,14 +90,17 @@ class BaseIterable:
 class ModelIterable(BaseIterable):
     """Iterable that yields a model instance for each row."""
 
-    def __iter__(self):
+    def __aiter__(self):
+        return aiter(self._aiter())
+
+    async def _aiter(self):
         queryset = self.queryset
         db = queryset.db
         compiler = queryset.query.get_compiler(using=db)
         fetch_mode = queryset._fetch_mode
         # Execute the query. This will also fill compiler.select, klass_info,
         # and annotations.
-        results = compiler.execute_sql(
+        results = await compiler.execute_sql(
             chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size
         )
         select, klass_info, annotation_col_map = (
@@ -128,7 +132,7 @@ class ModelIterable(BaseIterable):
             for field, related_objs in queryset._known_related_objects.items()
         ]
         peers = []
-        for row in compiler.results_iter(results):
+        async for row in compiler.results_iter(results):
             obj = model_cls.from_db(
                 db,
                 init_list,
@@ -438,8 +442,13 @@ class QuerySet(AltersData):
     def __aiter__(self):
         # Remember, __aiter__ itself is synchronous, it's the thing it returns
         # that is async!
+        # async def generator():
+        #     await sync_to_async(self._fetch_all)()
+        #     for item in self._result_cache:
+        #         yield item
+
         async def generator():
-            await sync_to_async(self._fetch_all)()
+            await self.__fetch_me__()
             for item in self._result_cache:
                 yield item
 
@@ -469,6 +478,8 @@ class QuerySet(AltersData):
             return self._result_cache[k]
 
         if isinstance(k, slice):
+            if k.step:
+                raise NotSupportedError
             qs = self._chain()
             if k.start is not None:
                 start = int(k.start)
@@ -479,7 +490,7 @@ class QuerySet(AltersData):
             else:
                 stop = None
             qs.query.set_limits(start, stop)
-            return list(qs)[:: k.step] if k.step else qs
+            return qs
 
         qs = self._chain()
         qs.query.set_limits(k, k + 1)
@@ -543,20 +554,22 @@ class QuerySet(AltersData):
     # METHODS THAT DO DATABASE QUERIES #
     ####################################
 
-    def _iterator(self, use_chunked_fetch, chunk_size):
+    async def _iterator(self, use_chunked_fetch, chunk_size):
         iterable = self._iterable_class(
             self,
             chunked_fetch=use_chunked_fetch,
             chunk_size=chunk_size or 2000,
         )
         if not self._prefetch_related_lookups or chunk_size is None:
-            yield from iterable
+            async for obj in iterable:
+                yield obj
             return
-
+        #FIXME
         iterator = iter(iterable)
         while results := list(islice(iterator, chunk_size)):
-            prefetch_related_objects(results, *self._prefetch_related_lookups)
-            yield from results
+            await prefetch_related_objects(results, *self._prefetch_related_lookups)
+            async for obj in iterable:
+                yield obj
 
     def iterator(self, chunk_size=None):
         """
@@ -1198,27 +1211,27 @@ class QuerySet(AltersData):
     async def alatest(self, *fields):
         return await sync_to_async(self.latest)(*fields)
 
-    def first(self):
+    async def first(self):
         """Return the first object of a query or None if no match is found."""
         if self.ordered or not self.query.default_ordering:
             queryset = self
         else:
             self._check_ordering_first_last_queryset_aggregation(method="first")
             queryset = self.order_by("pk")
-        for obj in queryset[:1]:
+        async for obj in queryset[:1]:
             return obj
 
     async def afirst(self):
         return await sync_to_async(self.first)()
 
-    def last(self):
+    async def last(self):
         """Return the last object of a query or None if no match is found."""
         if self.ordered or not self.query.default_ordering:
             queryset = self.reverse()
         else:
             self._check_ordering_first_last_queryset_aggregation(method="last")
             queryset = self.order_by("-pk")
-        for obj in queryset[:1]:
+        async for obj in queryset[:1]:
             return obj
 
     async def alast(self):
@@ -1425,7 +1438,7 @@ class QuerySet(AltersData):
 
     aupdate.alters_data = True
 
-    def _update(self, values, returning_fields=None):
+    async def _update(self, values, returning_fields=None):
         """
         A version of update() that accepts field objects instead of field
         names. Used primarily for model saving and not intended for use by
@@ -1441,7 +1454,7 @@ class QuerySet(AltersData):
         self._result_cache = None
         if returning_fields is None:
             return query.get_compiler(self.db).execute_sql(ROW_COUNT)
-        return query.get_compiler(self.db).execute_returning_sql(returning_fields)
+        return await query.get_compiler(self.db).execute_returning_sql(returning_fields)
 
     _update.alters_data = True
     _update.queryset_only = False
@@ -2109,7 +2122,7 @@ class QuerySet(AltersData):
     # PRIVATE METHODS #
     ###################
 
-    def _insert(
+    async def _insert(
         self,
         objs,
         fields,
@@ -2134,7 +2147,7 @@ class QuerySet(AltersData):
             unique_fields=unique_fields,
         )
         query.insert_values(fields, objs, raw=raw)
-        return query.get_compiler(using=using).execute_sql(returning_fields)
+        return await query.get_compiler(using=using).execute_sql(returning_fields)
 
     _insert.alters_data = True
     _insert.queryset_only = False
@@ -2255,9 +2268,24 @@ class QuerySet(AltersData):
 
     def _fetch_all(self):
         if self._result_cache is None:
-            self._result_cache = list(self._iterable_class(self))
+            raise FetchBlocked
         if self._prefetch_related_lookups and not self._prefetch_done:
-            self._prefetch_related_objects()
+            raise FetchBlocked
+
+    async def __fetch_me__(self):
+        if self._result_cache is None:
+            self._result_cache = [
+                obj async for obj in self._iterable_class(self)
+            ]
+        if self._prefetch_related_lookups and not self._prefetch_done:
+            await self._prefetch_related_objects()
+
+    def __await__(self):
+        return self.__await_me__().__await__()
+
+    async def __await_me__(self):
+        await self.__fetch_me__()
+        return self
 
     def _next_is_sticky(self):
         """

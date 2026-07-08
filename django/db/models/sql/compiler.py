@@ -1533,10 +1533,11 @@ class SQLCompiler:
 
         return converters
 
-    def apply_converters(self, rows, converters):
+    async def apply_converters(self, rows, converters):
         connection = self.connection
         converters = list(converters.items())
-        for row in map(list, rows):
+        async for row in rows:
+            row = list(row)
             for pos, (convs, expression) in converters:
                 value = row[pos]
                 for converter in convs:
@@ -1549,20 +1550,21 @@ class SQLCompiler:
         # composite_fields_to_tuples.
         return any(isinstance(expression, ColPairs) for expression in expressions)
 
-    def composite_fields_to_tuples(self, rows, expressions):
+    async def composite_fields_to_tuples(self, rows, expressions):
         col_pair_slices = [
             slice(i, i + len(expression))
             for i, expression in enumerate(expressions)
             if isinstance(expression, ColPairs)
         ]
 
-        for row in map(list, rows):
+        async for row in rows:
+            row = list(row)
             for pos in col_pair_slices:
                 row[pos] = (tuple(row[pos]),)
 
             yield row
 
-    def results_iter(
+    async def results_iter(
         self,
         results=None,
         tuple_expected=False,
@@ -1571,19 +1573,28 @@ class SQLCompiler:
     ):
         """Return an iterator over the results from executing this query."""
         if results is None:
-            results = self.execute_sql(
+            results = await self.execute_sql(
                 MULTI, chunked_fetch=chunked_fetch, chunk_size=chunk_size
             )
         fields = [s[0] for s in self.select[0 : self.col_count]]
         converters = self.get_converters(fields)
-        rows = chain.from_iterable(results)
+
+        async def rows():
+            async for rows in results:
+                for row in rows:
+                    yield row
+        # rows = chain.from_iterable(results)
+        rows = rows()
+
         if converters:
-            rows = self.apply_converters(rows, converters)
+            rows = await self.apply_converters(rows, converters)
         if self.has_composite_fields(fields):
-            rows = self.composite_fields_to_tuples(rows, fields)
+            rows = await self.composite_fields_to_tuples(rows, fields)
         if tuple_expected:
-            rows = map(tuple, rows)
-        return rows
+            rows = tuple(row async for row in rows)
+
+        async for row in rows:
+            yield row
 
     def has_results(self):
         """
@@ -1592,7 +1603,7 @@ class SQLCompiler:
         """
         return bool(self.execute_sql(SINGLE))
 
-    def execute_sql(
+    async def execute_sql(
         self, result_type=MULTI, chunked_fetch=False, chunk_size=GET_ITERATOR_CHUNK_SIZE
     ):
         """
@@ -1614,7 +1625,10 @@ class SQLCompiler:
                 raise EmptyResultSet
         except EmptyResultSet:
             if result_type == MULTI:
-                return iter([])
+                async def empty():
+                    if False:
+                        yield
+                return empty()
             else:
                 return
         if chunked_fetch:
@@ -1622,11 +1636,12 @@ class SQLCompiler:
         else:
             cursor = self.connection.cursor()
         try:
-            cursor.execute(sql, params)
+            async with cursor as cursor:
+                await cursor.execute(sql, params)
         except Exception as e:
             # Might fail for server-side cursors (e.g. connection closed)
             try:
-                cursor.close()
+                await cursor.close()
             except DatabaseError:
                 raise e from None
             raise
@@ -1641,29 +1656,44 @@ class SQLCompiler:
             return cursor
         if result_type == SINGLE:
             try:
-                val = cursor.fetchone()
+                val = await cursor.fetchone()
                 if val:
                     return val[0 : self.col_count]
                 return val
             finally:
                 # done with the cursor
-                cursor.close()
+                await cursor.close()
         if result_type == NO_RESULTS:
-            cursor.close()
+            await cursor.close()
             return
 
-        result = cursor_iter(
+        async def cursor_aiter(cursor, col_count):
+            try:
+                while True:
+                    rows = await cursor.fetchmany(chunk_size)
+                    if rows == self.connection.features.empty_fetchmany_value:
+                        return
+                    if col_count is not None:
+                        rows = [r[:col_count] for r in rows]
+
+                    yield rows
+            finally:
+                await cursor.close()
+
+        result = cursor_aiter(
             cursor,
-            self.connection.features.empty_fetchmany_value,
             self.col_count if self.has_extra_select else None,
-            chunk_size,
         )
+
         if not chunked_fetch or not self.connection.features.can_use_chunked_reads:
             # If we are using non-chunked reads, we return the same data
             # structure as normally, but ensure it is all read into memory
             # before going any further. Use chunked_fetch if requested,
             # unless the database doesn't support it.
-            return list(result)
+            # return list(result)
+            'do nothing'
+            # return [rows async for rows in result]
+
         return result
 
     def explain_query(self):
@@ -1922,7 +1952,7 @@ class SQLInsertCompiler(SQLCompiler):
                 for p, vals in zip(placeholder_rows, param_rows)
             ]
 
-    def execute_sql(self, returning_fields=None):
+    async def execute_sql(self, returning_fields=None):
         assert not (
             returning_fields
             and len(self.query.objs) != 1
@@ -1931,9 +1961,9 @@ class SQLInsertCompiler(SQLCompiler):
         opts = self.query.get_meta()
         self.returning_fields = returning_fields
         cols = []
-        with self.connection.cursor() as cursor:
+        async with self.connection.cursor() as cursor:
             for sql, params in self.as_sql():
-                cursor.execute(sql, params)
+                await cursor.execute(sql, params)
             if not self.returning_fields:
                 return []
             obj_len = len(self.query.objs)
@@ -1943,7 +1973,7 @@ class SQLInsertCompiler(SQLCompiler):
             ) or (
                 self.connection.features.can_return_columns_from_insert and obj_len == 1
             ):
-                rows = self.connection.ops.fetch_returned_rows(
+                rows = await self.connection.ops.fetch_returned_rows(
                     cursor, self.returning_params
                 )
                 cols = [field.get_col(opts.db_table) for field in self.returning_fields]
@@ -2111,20 +2141,20 @@ class SQLUpdateCompiler(SQLCompiler):
                 params.extend(self.returning_params)
         return " ".join(result), tuple(update_params + params)
 
-    def execute_sql(self, result_type):
+    async def execute_sql(self, result_type):
         """
         Execute the specified update. Return the number of rows affected by
         the primary update query. The "primary update query" is the first
         non-empty query that is executed. Row counts for any subsequent,
         related queries are not available.
         """
-        row_count = super().execute_sql(result_type)
+        row_count = await super().execute_sql(result_type)
         is_empty = row_count is None
         row_count = row_count or 0
 
         for query in self.query.get_related_updates():
             # If the result_type is NO_RESULTS then the aux_row_count is None.
-            aux_row_count = query.get_compiler(self.using).execute_sql(result_type)
+            aux_row_count = await query.get_compiler(self.using).execute_sql(result_type)
             if is_empty and aux_row_count:
                 # Returns the row count for any related updates as the number
                 # of rows updated.
@@ -2132,7 +2162,7 @@ class SQLUpdateCompiler(SQLCompiler):
                 is_empty = False
         return row_count
 
-    def execute_returning_sql(self, returning_fields):
+    async def execute_returning_sql(self, returning_fields):
         """
         Execute the specified update and return rows of the returned columns
         associated with the specified returning_field if the backend supports
@@ -2147,14 +2177,14 @@ class SQLUpdateCompiler(SQLCompiler):
             not returning_fields
             or not self.connection.features.can_return_rows_from_update
         ):
-            row_count = self.execute_sql(ROW_COUNT)
+            row_count = await self.execute_sql(ROW_COUNT)
             return [()] * row_count
 
         self.returning_fields = returning_fields
-        with self.connection.cursor() as cursor:
+        async with self.connection.cursor() as cursor:
             sql, params = self.as_sql()
-            cursor.execute(sql, params)
-            rows = self.connection.ops.fetch_returned_rows(
+            await cursor.execute(sql, params)
+            rows = await self.connection.ops.fetch_returned_rows(
                 cursor, self.returning_params
             )
         opts = self.query.get_meta()

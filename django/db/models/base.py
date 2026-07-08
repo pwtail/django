@@ -838,7 +838,7 @@ class Model(AltersData, metaclass=ModelBase):
             return getattr(self, field_name)
         return getattr(self, field.attname)
 
-    def save(
+    async def save(
         self,
         *,
         force_insert=False,
@@ -901,7 +901,7 @@ class Model(AltersData, metaclass=ModelBase):
             if loaded_fields:
                 update_fields = frozenset(loaded_fields)
 
-        self.save_base(
+        await self.save_base(
             using=using,
             force_insert=force_insert,
             force_update=force_update,
@@ -947,7 +947,7 @@ class Model(AltersData, metaclass=ModelBase):
                 )
         return force_insert
 
-    def save_base(
+    async def save_base(
         self,
         raw=False,
         force_insert=False,
@@ -990,10 +990,10 @@ class Model(AltersData, metaclass=ModelBase):
             if not raw:
                 # Validate force insert only when parents are inserted.
                 force_insert = self._validate_force_insert(force_insert)
-                parent_inserted = self._save_parents(
+                parent_inserted = await self._save_parents(
                     cls, using, update_fields, force_insert
                 )
-            updated = self._save_table(
+            updated = await self._save_table(
                 raw,
                 cls,
                 force_insert or parent_inserted,
@@ -1019,7 +1019,7 @@ class Model(AltersData, metaclass=ModelBase):
 
     save_base.alters_data = True
 
-    def _save_parents(
+    async def _save_parents(
         self, cls, using, update_fields, force_insert, updated_parents=None
     ):
         """Save all the parents of cls using values from self."""
@@ -1036,14 +1036,14 @@ class Model(AltersData, metaclass=ModelBase):
             ):
                 setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
             if (parent_updated := updated_parents.get(parent)) is None:
-                parent_inserted = self._save_parents(
+                parent_inserted = await self._save_parents(
                     cls=parent,
                     using=using,
                     update_fields=update_fields,
                     force_insert=force_insert,
                     updated_parents=updated_parents,
                 )
-                updated = self._save_table(
+                updated = await self._save_table(
                     cls=parent,
                     using=using,
                     update_fields=update_fields,
@@ -1066,7 +1066,7 @@ class Model(AltersData, metaclass=ModelBase):
                     field.delete_cached_value(self)
         return inserted
 
-    def _save_table(
+    async def _save_table(
         self,
         raw=False,
         cls=None,
@@ -1137,7 +1137,7 @@ class Model(AltersData, metaclass=ModelBase):
                     value, "resolve_expression"
                 ):
                     returning_fields.append(field)
-            results = self._do_update(
+            results = await self._do_update(
                 base_qs,
                 using,
                 pk_val,
@@ -1160,7 +1160,7 @@ class Model(AltersData, metaclass=ModelBase):
                 # autopopulate the _order field
                 field = meta.order_with_respect_to
                 filter_args = field.get_filter_kwargs_for_object(self)
-                self._order = (
+                self._order = await (
                     cls._base_manager.using(using)
                     .filter(**filter_args)
                     .aggregate(
@@ -1196,14 +1196,14 @@ class Model(AltersData, metaclass=ModelBase):
                     and not (pk_set and field is meta.auto_field)
                 ):
                     returning_fields.remove(field)
-            results = self._do_insert(
+            results = await self._do_insert(
                 cls._base_manager, using, insert_fields, returning_fields, raw
             )
             if results:
                 self._assign_returned_values(results[0], returning_fields)
         return updated
 
-    def _do_update(
+    async def _do_update(
         self,
         base_qs,
         using,
@@ -1241,14 +1241,14 @@ class Model(AltersData, metaclass=ModelBase):
             if results := filtered._update(values, returning_fields):
                 return results
             return [()] if filtered.exists() else []
-        return filtered._update(values, returning_fields)
+        return await filtered._update(values, returning_fields)
 
-    def _do_insert(self, manager, using, fields, returning_fields, raw):
+    async def _do_insert(self, manager, using, fields, returning_fields, raw):
         """
         Do an INSERT. If returning_fields is defined then this method should
         return the newly created data for the model.
         """
-        return manager._insert(
+        return await manager._insert(
             [self],
             fields=fields,
             returning_fields=returning_fields,

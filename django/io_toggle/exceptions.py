@@ -1,0 +1,3 @@
+
+class FetchBlocked(Exception):
+    pass
