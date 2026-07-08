@@ -1587,12 +1587,11 @@ class SQLCompiler:
         rows = rows()
 
         if converters:
-            #FIXME
             rows = await self.apply_converters(rows, converters)
         if self.has_composite_fields(fields):
             rows = await self.composite_fields_to_tuples(rows, fields)
         if tuple_expected:
-            rows = map(tuple, rows)
+            rows = tuple(row async for row in rows)
         return rows
 
         #TODO
@@ -1626,7 +1625,10 @@ class SQLCompiler:
                 raise EmptyResultSet
         except EmptyResultSet:
             if result_type == MULTI:
-                return iter([])
+                async def empty():
+                    if False:
+                        yield
+                return empty()
             else:
                 return
         if chunked_fetch:

@@ -91,7 +91,7 @@ class ModelIterable(BaseIterable):
     """Iterable that yields a model instance for each row."""
 
     def __aiter__(self):
-        return self._aiter()
+        return aiter(self._aiter())
 
     async def _aiter(self):
         queryset = self.queryset
@@ -132,7 +132,7 @@ class ModelIterable(BaseIterable):
             for field, related_objs in queryset._known_related_objects.items()
         ]
         peers = []
-        for row in compiler.results_iter(results):
+        async for row in compiler.results_iter(results):
             obj = model_cls.from_db(
                 db,
                 init_list,
@@ -556,20 +556,22 @@ class QuerySet(AltersData):
     # METHODS THAT DO DATABASE QUERIES #
     ####################################
 
-    def _iterator(self, use_chunked_fetch, chunk_size):
+    async def _iterator(self, use_chunked_fetch, chunk_size):
         iterable = self._iterable_class(
             self,
             chunked_fetch=use_chunked_fetch,
             chunk_size=chunk_size or 2000,
         )
         if not self._prefetch_related_lookups or chunk_size is None:
-            yield from iterable
+            async for obj in iterable:
+                yield obj
             return
-
+        #FIXME
         iterator = iter(iterable)
         while results := list(islice(iterator, chunk_size)):
-            prefetch_related_objects(results, *self._prefetch_related_lookups)
-            yield from results
+            await prefetch_related_objects(results, *self._prefetch_related_lookups)
+            async for obj in iterable:
+                yield obj
 
     def iterator(self, chunk_size=None):
         """

@@ -7,7 +7,7 @@ Requires psycopg2 >= 2.9.9 or psycopg >= 3.1.12
 import asyncio
 import threading
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, asynccontextmanager
 from functools import lru_cache
 
 from django.conf import settings
@@ -456,7 +456,8 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         return self.timezone
 
     @async_unsafe
-    def chunked_cursor(self):
+    @asynccontextmanager
+    async def chunked_cursor(self):
         self._named_cursor_idx += 1
         # Get the current async task
         # Note that right now this is behind @async_unsafe, so this is
@@ -473,7 +474,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         else:
             task_ident = "sync"
         # Use that and the thread ident to get a unique name
-        return self._cursor(
+        cur = await self._cursor(
             name="_django_curs_%d_%s_%d"
             % (
                 # Avoid reusing name in other threads / tasks
@@ -482,6 +483,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 self._named_cursor_idx,
             )
         )
+        yield cur
 
     def _set_autocommit(self, autocommit):
         with self.wrap_database_errors:
@@ -606,6 +608,12 @@ if is_psycopg3:
         specify how parameters should be bound instead, which ServerCursor
         would inherit, but that's not the case.
         """
+
+    class ServerSideCursor(
+        CursorMixin, Database.client_cursor.ClientCursorMixin, Database.AsyncServerCursor
+    ):
+        'overwrite it'
+
 
     class CursorDebugWrapper(BaseCursorDebugWrapper):
         def copy(self, statement):
